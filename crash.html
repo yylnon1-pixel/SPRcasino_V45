@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Crash - Online Multiplayer</title>
+    <script src="https://telegram.org/js/telegram-web-app.js"></script>
+    <script src="https://cdn.socket.io/4.7.2/socket.io.min.js"></script>
+    <style>
+        :root {
+            --bg: var(--tg-theme-bg-color, #0f0f14);
+            --sec-bg: var(--tg-theme-secondary-bg-color, #1b1f3a);
+            --text: var(--tg-theme-text-color, #ffffff);
+            --btn: var(--tg-theme-button-color, #5e8fff);
+            --hint: var(--tg-theme-hint-color, #708499);
+            --success: #2ecc71;
+            --danger: #ff4d4d;
+        }
+
+        body {
+            font-family: -apple-system, sans-serif;
+            margin: 0; background-color: var(--bg); color: var(--text);
+            display: flex; flex-direction: column; height: 100vh; overflow: hidden;
+        }
+
+        .game-header {
+            flex: 1; display: flex; flex-direction: column;
+            align-items: center; justify-content: center; position: relative;
+        }
+
+        .balance-card {
+            background: var(--sec-bg); padding: 10px 25px; border-radius: 15px;
+            font-size: 20px; font-weight: 800; margin-top: 15px;
+            font-variant-numeric: tabular-nums;
+        }
+
+        #multiplier { font-size: 60px; font-weight: 900; margin: 15px 0; transition: color 0.3s; }
+        #timer-display { color: var(--btn); font-weight: bold; font-size: 18px; height: 20px; }
+
+        .bets-list {
+            height: 180px; background: rgba(0,0,0,0.1);
+            overflow-y: auto; border-top: 1px solid rgba(255,255,255,0.05);
+        }
+
+        .bet-row {
+            display: flex; justify-content: space-between; padding: 8px 20px;
+            font-size: 13px; border-bottom: 1px solid rgba(255,255,255,0.02);
+        }
+        .bet-row.win { color: var(--success); background: rgba(46, 204, 113, 0.1); }
+
+        .panel {
+            background: var(--sec-bg); padding: 20px;
+            border-radius: 24px 24px 0 0; display: flex; flex-direction: column; gap: 10px;
+        }
+
+        .label { font-size: 11px; color: var(--hint); text-transform: uppercase; font-weight: bold; }
+        input {
+            background: var(--bg); border: 2px solid var(--btn); color: white;
+            padding: 12px; border-radius: 12px; font-size: 16px; outline: none;
+        }
+
+        .main-btn {
+            padding: 16px; border-radius: 14px; border: none;
+            background: var(--btn); color: white; font-weight: bold;
+            text-transform: uppercase; font-size: 15px; cursor: pointer;
+        }
+        .main-btn.cashout { background: var(--success); }
+        .main-btn:disabled { opacity: 0.5; }
+
+        #rocket {
+            position: absolute; font-size: 45px; bottom: 20%; left: 10%;
+            transition: transform 0.2s linear; display: none; z-index: 5;
+        }
+    </style>
+</head>
+<body>
+
+    <div class="game-header">
+        <div class="balance-card"><span id="bal-val">0.00</span> 💰</div>
+        <div id="timer-display">Подключение...</div>
+        <div id="multiplier">1.00x</div>
+        <div id="rocket">🚀</div>
+    </div>
+
+    <div class="bets-list" id="betsCont"></div>
+
+    <div class="panel">
+        <div style="display:flex; flex-direction:column; gap:4px;">
+            <span class="label">Ваша ставка</span>
+            <input type="number" id="betInp" value="5.00" step="1">
+        </div>
+        <button id="actionBtn" class="main-btn" onclick="handleBtn()">Поставить</button>
+    </div>
+
+    <script>
+        const tg = window.Telegram.WebApp;
+        const NGROK_URL = 'https://petrificant-phung-elliptically.ngrok-free.dev'; 
+        const MAX_BET = 20.00; 
+        const MAX_MULT = 10.00; 
+        
+        const socket = io(NGROK_URL, { 
+            transports: ['websocket', 'polling'],
+            extraHeaders: { "ngrok-skip-browser-warning": "true" } 
+        });
+
+        const user = tg.initDataUnsafe?.user;
+        const userId = user ? user.id : 12345;
+        const userName = user ? (user.username || user.first_name) : "Игрок";
+
+        let balance = 0;
+        let myCurrentBet = null;
+        let isProcessing = false;
+
+        tg.ready();
+        tg.expand();
+
+        // --- ИСПРАВЛЕННОЕ ПОЛУЧЕНИЕ БАЛАНСА ---
+        async function fetchBalance() {
+            try {
+                const res = await fetch(`${NGROK_URL}/get-balance/${userId}?v=${Date.now()}`, {
+                    headers: { 'ngrok-skip-browser-warning': 'true' }
+                });
+                const data = await res.json();
+                balance = data.balance;
+                document.getElementById('bal-val').textContent = balance.toFixed(2);
+            } catch (e) { 
+                console.error("Balance error:", e); 
+            }
+        }
+
+        socket.on('crashUpdate', (data) => {
+            const { crashState, activeBets } = data;
+            const multEl = document.getElementById('multiplier');
+            const btn = document.getElementById('actionBtn');
+            const rocket = document.getElementById('rocket');
+
+            let currentMult = crashState.multiplier;
+
+            if (currentMult >= MAX_MULT && myCurrentBet && myCurrentBet.status === 'playing') {
+                handleBtn(); 
+            }
+
+            if (crashState.status === 'waiting') {
+                isProcessing = false;
+                multEl.textContent = "x1.00";
+                multEl.style.color = 'var(--text)';
+                document.getElementById('timer-display').textContent = `Взлет через ${crashState.timer}с`;
+                rocket.style.display = 'none';
+                if (!myCurrentBet) {
+                    btn.disabled = false;
+                    btn.classList.remove('cashout');
+                    btn.textContent = "ПОСТАВИТЬ";
+                }
+            } 
+            else if (crashState.status === 'flying') {
+                multEl.textContent = currentMult.toFixed(2) + "x";
+                document.getElementById('timer-display').textContent = "В ПОЛЕТЕ";
+                rocket.style.display = 'block';
+                let move = Math.min((currentMult - 1) * 40, window.innerWidth - 100);
+                rocket.style.transform = `translate(${move}px, -${move}px)`;
+
+                if (myCurrentBet && myCurrentBet.status === 'playing') {
+                    btn.disabled = false;
+                    btn.classList.add('cashout');
+                    btn.textContent = "ЗАБРАТЬ " + (myCurrentBet.amount * currentMult).toFixed(2);
+                }
+            } 
+            else if (crashState.status === 'crashed') {
+                multEl.textContent = "BOOM";
+                multEl.style.color = 'var(--danger)';
+                myCurrentBet = null;
+                fetchBalance();
+            }
+
+            const cont = document.getElementById('betsCont');
+            cont.innerHTML = activeBets.map(b => `
+                <div class="bet-row ${b.status === 'won' ? 'win' : ''}">
+                    <span>👤 ${b.name}</span>
+                    <span>${b.status === 'won' ? 'x'+b.winMult : ''} ${b.amount} 💰</span>
+                </div>
+            `).join('');
+        });
+
+        // --- ИСПРАВЛЕННАЯ ОБРАБОТКА КНОПКИ ---
+        async function handleBtn() {
+            if (isProcessing) return;
+            const btn = document.getElementById('actionBtn');
+            const amount = parseFloat(document.getElementById('betInp').value);
+
+            // КЕШАУТ (ВЫИГРЫШ)
+            if (myCurrentBet && myCurrentBet.status === 'playing') {
+                isProcessing = true;
+                let currentMult = parseFloat(document.getElementById('multiplier').textContent.replace('x', ''));
+                if (currentMult > MAX_MULT) currentMult = MAX_MULT;
+                
+                const win = myCurrentBet.amount * currentMult;
+
+                socket.emit('crashCashout', { tgId: userId });
+                
+                try {
+                    await fetch(`${NGROK_URL}/win-mines`, {
+                        method: 'POST',
+                        headers: { 
+                            'Content-Type': 'application/json',
+                            'ngrok-skip-browser-warning': 'true' 
+                        },
+                        body: JSON.stringify({ tgId: userId, winAmount: win })
+                    });
+
+                    myCurrentBet.status = 'won';
+                    btn.disabled = true;
+                    btn.textContent = "ВЗЯТО: " + win.toFixed(2);
+                    tg.HapticFeedback.notificationOccurred('success');
+                    fetchBalance();
+                } catch (e) {
+                    console.error("Cashout error:", e);
+                    isProcessing = false;
+                }
+                return;
+            }
+
+            // СТАВКА
+            if (amount > balance || amount <= 0 || amount > MAX_BET) return tg.showAlert("Ошибка ставки");
+            
+            isProcessing = true;
+            try {
+                const res = await fetch(`${NGROK_URL}/play-mines`, {
+                    method: 'POST',
+                    headers: { 
+                        'Content-Type': 'application/json',
+                        'ngrok-skip-browser-warning': 'true'
+                    },
+                    body: JSON.stringify({ tgId: userId, bet: amount })
+                });
+                
+                if (res.ok) {
+                    myCurrentBet = { tgId: userId, name: userName, amount: amount, status: 'playing' };
+                    socket.emit('placeCrashBet', myCurrentBet);
+                    btn.disabled = true;
+                    btn.textContent = "СТАВКА ПРИНЯТА";
+                    fetchBalance();
+                } else { 
+                    isProcessing = false; 
+                }
+            } catch (e) {
+                console.error("Bet error:", e);
+                isProcessing = false;
+            }
+        }
+
+        window.onload = fetchBalance;
+        tg.BackButton.show();
+        tg.BackButton.onClick(() => window.location.href = 'index.html');
+    </script>
+</body>
+</html>
